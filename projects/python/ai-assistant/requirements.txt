@@ -1,0 +1,3 @@
+brilliant-sdk
+anthropic
+openai-whisper

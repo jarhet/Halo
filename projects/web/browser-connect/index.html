@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Halo Browser Connect</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: system-ui, sans-serif; max-width: 600px; margin: 2rem auto; padding: 0 1rem; }
+        h1 { margin-bottom: 1rem; }
+        .status { padding: 0.5rem 1rem; border-radius: 0.5rem; margin: 1rem 0; }
+        .status.disconnected { background: #fee; color: #c00; }
+        .status.connected { background: #efe; color: #060; }
+        button { padding: 0.5rem 1.5rem; font-size: 1rem; cursor: pointer; border: 1px solid #ccc; border-radius: 0.25rem; margin: 0.25rem; }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+        input[type="text"] { padding: 0.5rem; font-size: 1rem; width: 100%; margin: 0.5rem 0; border: 1px solid #ccc; border-radius: 0.25rem; }
+        #log { margin-top: 1rem; padding: 1rem; background: #f5f5f5; border-radius: 0.5rem; font-family: monospace; font-size: 0.85rem; max-height: 300px; overflow-y: auto; }
+    </style>
+</head>
+<body>
+    <h1>Halo Browser Connect</h1>
+    <div id="statusBar" class="status disconnected">Disconnected</div>
+
+    <button id="connectBtn" onclick="connectHalo()">Connect to Halo</button>
+    <button id="disconnectBtn" onclick="disconnectHalo()" disabled>Disconnect</button>
+
+    <h2 style="margin-top: 1.5rem;">Send Text</h2>
+    <input type="text" id="textInput" placeholder="Hello from the browser!" />
+    <button id="sendBtn" onclick="sendText()" disabled>Send to Display</button>
+
+    <div id="log"></div>
+
+    <script type="module">
+        import { HaloBle } from "https://cdn.jsdelivr.net/npm/brilliant-ble@latest/dist/index.js";
+        import { HaloMsg, TxText } from "https://cdn.jsdelivr.net/npm/brilliant-msg@latest/dist/index.js";
+
+        let ble = null;
+        let msg = null;
+
+        function log(text) {
+            const el = document.getElementById("log");
+            el.textContent += `${new Date().toLocaleTimeString()} ${text}\n`;
+            el.scrollTop = el.scrollHeight;
+        }
+
+        function setConnected(connected) {
+            const bar = document.getElementById("statusBar");
+            bar.className = `status ${connected ? "connected" : "disconnected"}`;
+            bar.textContent = connected ? "Connected" : "Disconnected";
+            document.getElementById("connectBtn").disabled = connected;
+            document.getElementById("disconnectBtn").disabled = !connected;
+            document.getElementById("sendBtn").disabled = !connected;
+        }
+
+        window.connectHalo = async function () {
+            try {
+                log("Requesting Bluetooth device...");
+                ble = new HaloBle();
+                msg = new HaloMsg(ble);
+                await ble.connect();
+                log(`Connected: ${ble.address}`);
+                setConnected(true);
+            } catch (e) {
+                log(`Error: ${e.message}`);
+            }
+        };
+
+        window.disconnectHalo = async function () {
+            try {
+                await ble.disconnect();
+                log("Disconnected.");
+                setConnected(false);
+            } catch (e) {
+                log(`Error: ${e.message}`);
+            }
+        };
+
+        window.sendText = async function () {
+            const text = document.getElementById("textInput").value || "Hello!";
+            try {
+                const tx = new TxText(text, { x: 10, y: 10, color: 1 });
+                await msg.send(tx);
+                log(`Sent: "${text}"`);
+            } catch (e) {
+                log(`Error: ${e.message}`);
+            }
+        };
+    </script>
+</body>
+</html>
