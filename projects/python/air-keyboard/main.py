@@ -20,6 +20,7 @@ from collections import deque
 from tracker import HandTracker
 from keyboard import VirtualKeyboard
 import recognizer
+from asl import ASLRecognizer
 
 
 # ── Layout constants ─────────────────────────────────────────────
@@ -163,7 +164,7 @@ class TrainingState:
 
 
 # ── Draw mode state ──────────────────────────────────────────
-MODES = ["surface", "air", "draw", "mouse"]
+MODES = ["asl", "surface", "air", "draw"]
 
 
 class DrawState:
@@ -330,6 +331,52 @@ class MouseState:
         self._fist_start = 0.0
         return was_down
 
+    def cancel_fist(self):
+        """Cancel pending fist click (used when both-fists toggle fires)."""
+        self._fisting = False
+        self._fist_start = 0.0
+        was_down = self.mouse_down
+        self.mouse_down = False
+        return was_down
+
+
+# ── Both-fists toggle ──────────────────────────────────────────
+class BothFistsToggle:
+    """Hold both fists for HOLD_TIME to toggle mouse on/off."""
+
+    HOLD_TIME = 0.6
+    COOLDOWN = 1.0
+
+    def __init__(self):
+        self.start = None
+        self.cooldown_until = 0.0
+        self.progress = 0.0
+
+    def update(self, both_fists):
+        now = time.time()
+        if now < self.cooldown_until:
+            self.start = None
+            self.progress = 0.0
+            return False
+
+        if both_fists:
+            if self.start is None:
+                self.start = now
+            self.progress = min(1.0, (now - self.start) / self.HOLD_TIME)
+            if self.progress >= 1.0:
+                self.start = None
+                self.progress = 0.0
+                self.cooldown_until = now + self.COOLDOWN
+                return True
+        else:
+            self.start = None
+            self.progress = 0.0
+
+        return False
+
+    def in_cooldown(self):
+        return time.time() < self.cooldown_until
+
 
 # ── Swipe gestures ──────────────────────────────────────────────
 class SwipeState:
@@ -450,9 +497,7 @@ def draw_side_panel(canvas, tracker, buf, fps, inject, show_debug):
     # Mode
     put(canvas, "MODE", x, y, 0.38, TEXT_DIM)
     y += 28
-    modes = [("Surface", "surface"), ("Air", "air"), ("Draw", "draw")]
-    if tracker.mode == "mouse":
-        modes.append(("Mouse", "mouse"))
+    modes = [("ASL", "asl"), ("Surface", "surface"), ("Air", "air"), ("Draw", "draw")]
     for label, val in modes:
         active = tracker.mode == val
         prefix = "> " if active else "  "
@@ -794,6 +839,9 @@ def main():
     screen_w, screen_h = _detect_screen_size()
     mouse_state = MouseState(screen_w, screen_h)
     swipe_state = SwipeState()
+    asl = ASLRecognizer()
+    both_fists_toggle = BothFistsToggle()
+    mouse_enabled = True
     print(f"Screen: {screen_w}x{screen_h}")
     show_help = True
     show_debug = False
@@ -820,8 +868,116 @@ def main():
         # ── Hand tracking ──
         tracker.process(rgb)
 
-        if tracker.mode == "draw":
-            # Draw mode: trace letters with index finger
+        # ── Both-fists toggle (always checked) ──
+        both_fists = tracker.is_both_fists()
+        if both_fists_toggle.update(both_fists):
+            mouse_enabled = not mouse_enabled
+            was_down = mouse_state.cancel_fist()
+            if was_down and mouse_ctrl:
+                mouse_ctrl.release(mouse_button.left)
+            print(f"Mouse {'ON' if mouse_enabled else 'OFF'} (both-fists toggle)")
+
+        if tracker.mode == "asl":
+            # ── Right hand: ASL recognition ──
+            if not both_fists and not both_fists_toggle.in_cooldown():
+                right_hand = tracker.get_right_hand()
+                right_hs = tracker.get_right_hand_size()
+                if right_hand and right_hs:
+                    typed = asl.update(right_hand, right_hs)
+                    if typed:
+                        if typed == '_SPC':
+                            buf.add(" ", "SPACE")
+                        elif typed == '_DEL':
+                            buf.add("\b", "DEL")
+                        else:
+                            buf.add(typed.lower(), typed)
+                            print(f"ASL: {typed}")
+
+            # ── Left hand: mouse control ──
+            if mouse_enabled and not both_fists:
+                palm = tracker.get_palm_center()
+                pinch_dist = tracker.get_pinch_distance()
+                left_fist = tracker.is_fist()
+
+                swipe_ready = tracker.is_hand_horizontal()
+                if swipe_ready and palm:
+                    swipe_dir = swipe_state.update(palm[0], palm[1])
+                else:
+                    if palm:
+                        swipe_state.prev_x = palm[0]
+                    swipe_state.vel_frames = 0
+                    swipe_dir = None
+                swiping = swipe_state.vel_frames > 0
+
+                if swipe_dir:
+                    _do_swipe(swipe_dir)
+                    mouse_state.sx = None
+                    print(f"Swipe: {swipe_dir}")
+                elif not swiping and palm:
+                    px, py = mouse_state.update(palm[0], palm[1], pinch_dist)
+                    if mouse_ctrl:
+                        mouse_ctrl.position = (px, py)
+
+                    action = mouse_state.check_fist(left_fist)
+                    if action == "click" and mouse_ctrl:
+                        mouse_ctrl.press(mouse_button.left)
+                        mouse_ctrl.release(mouse_button.left)
+                    elif action == "dblclick" and mouse_ctrl:
+                        mouse_ctrl.press(mouse_button.left)
+                        mouse_ctrl.release(mouse_button.left)
+                        mouse_ctrl.press(mouse_button.left)
+                        mouse_ctrl.release(mouse_button.left)
+                    elif action == "down" and mouse_ctrl:
+                        mouse_ctrl.press(mouse_button.left)
+                    elif action == "up" and mouse_ctrl:
+                        mouse_ctrl.release(mouse_button.left)
+                elif not palm and mouse_state.mouse_down:
+                    mouse_state.mouse_down = False
+                    if mouse_ctrl:
+                        mouse_ctrl.release(mouse_button.left)
+
+            tracker.draw_hands(frame)
+
+            h, w = frame.shape[:2]
+            # ASL overlay on camera
+            det = asl.current
+            if det and not both_fists:
+                display = det if not det.startswith('_') else {'_SPC': 'SPC', '_DEL': 'DEL'}.get(det, det)
+                cv2.putText(frame, display, (w // 2 - 30, 50),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.5, (80, 220, 140), 3)
+                if asl.progress > 0.05:
+                    bar_w = int(asl.progress * 120)
+                    cv2.rectangle(frame, (w // 2 - 60, 60), (w // 2 - 60 + bar_w, 70),
+                                  (0, 200, 255), -1)
+
+            # Mouse overlay on camera
+            if mouse_enabled:
+                palm = tracker.get_palm_center()
+                if palm:
+                    px, py = int(palm[0] * w), int(palm[1] * h)
+                    size = 12 + int(mouse_state.speed_pct * 0.18)
+                    cv2.drawMarker(frame, (px, py), (0, 255, 255),
+                                   cv2.MARKER_CROSS, size, 2)
+                    if mouse_state._fisting:
+                        cv2.circle(frame, (px, py), 25, (0, 60, 255), 3)
+                    if mouse_state.mouse_down:
+                        cv2.circle(frame, (px, py), 30, (0, 0, 255), 3)
+
+            # Both-fists progress
+            if both_fists_toggle.progress > 0.05:
+                bar_w = int(both_fists_toggle.progress * 100)
+                cv2.rectangle(frame, (10, h - 30), (10 + bar_w, h - 20),
+                              (0, 200, 255), -1)
+                cv2.putText(frame, "TOGGLE", (10, h - 35),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 200, 255), 1)
+
+            # Mouse status
+            ms_label = "MOUSE: ON" if mouse_enabled else "MOUSE: OFF"
+            ms_col = (0, 255, 100) if mouse_enabled else (100, 100, 120)
+            cv2.putText(frame, ms_label, (10, 25),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, ms_col, 1)
+
+        elif tracker.mode == "draw":
             tip = tracker.get_index_tip()
             if tip:
                 should_recognize = draw_state.update(tip[0], tip[1])
@@ -844,68 +1000,6 @@ def main():
 
             tracker.draw_hands(frame)
             draw_trail(frame, draw_state.trail)
-
-        elif tracker.mode == "mouse":
-            pinch_dist = tracker.get_pinch_distance()
-            palm = tracker.get_palm_center()
-
-            # Swipe detection — hand horizontal + fast lateral movement
-            swipe_ready = tracker.is_hand_horizontal()
-            if swipe_ready and palm:
-                swipe_dir = swipe_state.update(palm[0], palm[1])
-            else:
-                if palm:
-                    swipe_state.prev_x = palm[0]
-                swipe_state.vel_frames = 0
-                swipe_dir = None
-            swiping = swipe_state.vel_frames > 0
-
-            fist = tracker.is_fist()
-
-            if swipe_dir:
-                _do_swipe(swipe_dir)
-                mouse_state.sx = None
-                print(f"Swipe: {swipe_dir}")
-            elif not swiping and palm:
-                px, py = mouse_state.update(palm[0], palm[1], pinch_dist)
-                if mouse_ctrl:
-                    mouse_ctrl.position = (px, py)
-
-                action = mouse_state.check_fist(fist)
-                if action == "click" and mouse_ctrl:
-                    mouse_ctrl.press(mouse_button.left)
-                    mouse_ctrl.release(mouse_button.left)
-                elif action == "dblclick" and mouse_ctrl:
-                    mouse_ctrl.press(mouse_button.left)
-                    mouse_ctrl.release(mouse_button.left)
-                    mouse_ctrl.press(mouse_button.left)
-                    mouse_ctrl.release(mouse_button.left)
-                elif action == "down" and mouse_ctrl:
-                    mouse_ctrl.press(mouse_button.left)
-                elif action == "up" and mouse_ctrl:
-                    mouse_ctrl.release(mouse_button.left)
-            elif not palm and mouse_state.mouse_down:
-                mouse_state.mouse_down = False
-                if mouse_ctrl:
-                    mouse_ctrl.release(mouse_button.left)
-
-            tracker.draw_hands(frame)
-
-            h, w = frame.shape[:2]
-            if swipe_ready:
-                cv2.putText(frame, "SWIPE READY", (10, 30),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 180), 2)
-            if swipe_state.last_dir and time.time() - swipe_state.last_time < 0.6:
-                arrow = "<---" if swipe_state.last_dir == "left" else "--->"
-                cv2.putText(frame, arrow, (w // 2 - 60, h // 2),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1.5, (255, 180, 0), 3)
-            elif palm:
-                px, py = int(palm[0] * w), int(palm[1] * h)
-                size = 12 + int(mouse_state.speed_pct * 0.18)
-                cv2.drawMarker(frame, (px, py), (0, 255, 255),
-                               cv2.MARKER_CROSS, size, 2)
-                if mouse_state._fisting:
-                    cv2.circle(frame, (px, py), 25, (0, 60, 255), 3)
 
         else:
             # Surface / Air mode: tap detection
@@ -970,30 +1064,32 @@ def main():
         draw_status_bar(canvas, tracker, fps, inject)
 
         # Overlays
-        if tracker.mode == "mouse":
-            if mouse_state.mouse_down:
-                put(canvas, "DRAG", cx + 10, cy + 30, 0.6, (0, 60, 255), 2)
-            elif mouse_state._fisting:
-                held = time.time() - mouse_state._fist_start
-                put(canvas, f"FIST {held:.1f}s", cx + 10, cy + 30, 0.5, (0, 180, 255))
-            else:
-                put(canvas, f"SPEED {mouse_state.speed_pct}%", cx + 10, cy + 30, 0.5, ACCENT)
+        if tracker.mode == "asl":
+            det = asl.current
+            if det:
+                display = det if not det.startswith('_') else {'_SPC': 'SPC', '_DEL': 'DEL'}.get(det, det)
+                put(canvas, display, cx + disp_w // 2 - 20, cy + 50, 1.8, ACCENT, 3)
+                if asl.progress > 0.05:
+                    bar_w = int(asl.progress * 120)
+                    cv2.rectangle(canvas, (cx + disp_w // 2 - 60, cy + 60),
+                                  (cx + disp_w // 2 - 60 + bar_w, cy + 68),
+                                  (0, 200, 255), -1)
+            if mouse_enabled:
+                if mouse_state.mouse_down:
+                    put(canvas, "DRAG", cx + 10, cy + 30, 0.6, (0, 60, 255), 2)
+                elif mouse_state._fisting:
+                    held = time.time() - mouse_state._fist_start
+                    put(canvas, f"L-FIST {held:.1f}s", cx + 10, cy + 30, 0.5, (0, 180, 255))
+                else:
+                    put(canvas, f"SPEED {mouse_state.speed_pct}%", cx + 10, cy + 30, 0.5, ACCENT)
+            ms_label = "MOUSE: ON" if mouse_enabled else "MOUSE: OFF"
+            ms_col = (0, 255, 100) if mouse_enabled else TEXT_DIM
+            put(canvas, ms_label, cx + 10, cy + disp_h - 15, 0.4, ms_col)
 
         if tracker.mode == "draw":
             draw_recognition(canvas, draw_state, cx, cy, disp_w, disp_h)
 
-        # Fist debug readout (mouse mode only)
-        if tracker.mode == "mouse":
-            fist_dbg = tracker.get_fist_debug()
-            fist_val = tracker.is_fist()
-            fist_col = (0, 255, 100) if fist_val else (100, 100, 120)
-            held = ""
-            if mouse_state._fisting:
-                h_time = time.time() - mouse_state._fist_start
-                held = f"  HOLD: {h_time:.1f}s"
-            put(canvas, f"FIST: {'YES' if fist_val else 'NO'}{held}  {fist_dbg}", cx + 10, cy + disp_h - 15, 0.35, fist_col)
-
-        if show_debug and tracker.mode not in ("draw", "mouse"):
+        if show_debug and tracker.mode not in ("draw", "asl"):
             draw_debug(canvas, tracker.get_debug(), cx, cy, disp_w, disp_h)
 
         if training.active:

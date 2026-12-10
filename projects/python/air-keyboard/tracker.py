@@ -76,7 +76,7 @@ class HandTracker:
         self._landmarker = HandLandmarker.create_from_options(options)
         self._frame_ts = 0
 
-        self.mode = "surface"
+        self.mode = "asl"
         self.air_fingers = [1, 2]
         self.surface_fingers = [0, 1, 2, 3, 4]
 
@@ -134,6 +134,13 @@ class HandTracker:
         """Return the index of the right hand in _landmarks, or None."""
         for hi in range(len(self._landmarks)):
             if self._get_handedness(hi) == "Right":
+                return hi
+        return None
+
+    def _left_hand_index(self):
+        """Return the index of the left hand in _landmarks, or None."""
+        for hi in range(len(self._landmarks)):
+            if self._get_handedness(hi) == "Left":
                 return hi
         return None
 
@@ -259,9 +266,11 @@ class HandTracker:
             return None
         return (self._landmarks[0][TIPS[1]].x, self._landmarks[0][TIPS[1]].y)
 
+    # ── Left hand (mouse control) ─────────────────────────────
+
     def get_pinch_distance(self):
-        """Return thumb-index distance normalized by hand size (distance-independent)."""
-        hi = self._right_hand_index()
+        """Left hand thumb-index distance normalized by hand size."""
+        hi = self._left_hand_index()
         if hi is None:
             return None
         hand = self._landmarks[hi]
@@ -270,8 +279,8 @@ class HandTracker:
         return raw / hand_size
 
     def get_palm_center(self):
-        """Average of wrist + MCP joints for right hand."""
-        hi = self._right_hand_index()
+        """Left hand palm center for mouse cursor."""
+        hi = self._left_hand_index()
         if hi is None:
             return None
         hand = self._landmarks[hi]
@@ -279,55 +288,9 @@ class HandTracker:
         return (sum(hand[i].x for i in idxs) / 5,
                 sum(hand[i].y for i in idxs) / 5)
 
-    def is_fist(self):
-        """True when right hand is a fist — works from any camera angle."""
-        hi = self._right_hand_index()
-        if hi is None:
-            self._fist_debug = "no right hand"
-            return False
-        hand = self._landmarks[hi]
-
-        # Method 1: curl ratio (reliable from side/palm views)
-        all_curled = True
-        curl_ratios = []
-        for fi in range(1, 5):
-            tp = _dist2d(hand[TIPS[fi]], hand[PIPS[fi]])
-            pm = _dist2d(hand[PIPS[fi]], hand[MCPS[fi]])
-            ratio = tp / max(pm, 0.001)
-            curl_ratios.append(ratio)
-            if ratio > 0.4:
-                all_curled = False
-        if all_curled:
-            self._fist_debug = f"curl OK [{' '.join(f'{r:.2f}' for r in curl_ratios)}]"
-            return True
-
-        # Method 2: fingertip-to-palm proximity (works when fist points at camera)
-        palm_x = sum(hand[i].x for i in [0, 5, 9, 13, 17]) / 5
-        palm_y = sum(hand[i].y for i in [0, 5, 9, 13, 17]) / 5
-        hand_size = max(_dist2d(hand[0], hand[9]), 0.01)
-        prox_ratios = []
-        prox_ok = True
-        for fi in range(1, 5):
-            tip = hand[TIPS[fi]]
-            d = ((tip.x - palm_x) ** 2 + (tip.y - palm_y) ** 2) ** 0.5
-            r = d / hand_size
-            prox_ratios.append(r)
-            if r > 0.4:
-                prox_ok = False
-
-        self._fist_debug = (
-            f"curl [{' '.join(f'{r:.2f}' for r in curl_ratios)}] "
-            f"prox [{' '.join(f'{r:.2f}' for r in prox_ratios)}] "
-            f"hs={hand_size:.3f}"
-        )
-        return prox_ok
-
-    def get_fist_debug(self):
-        return getattr(self, '_fist_debug', '')
-
     def is_hand_horizontal(self):
-        """True when right hand's wrist-to-fingers axis is roughly horizontal."""
-        hi = self._right_hand_index()
+        """True when left hand is roughly horizontal (for swipe)."""
+        hi = self._left_hand_index()
         if hi is None:
             return False
         hand = self._landmarks[hi]
@@ -336,6 +299,65 @@ class HandTracker:
         dx = abs(mid_mcp.x - wrist.x)
         dy = abs(mid_mcp.y - wrist.y)
         return dx > dy * 0.5
+
+    # ── Fist detection (any hand) ───────────────────────────
+
+    def _is_hand_fist(self, hi):
+        if hi is None or hi >= len(self._landmarks):
+            return False
+        hand = self._landmarks[hi]
+
+        all_curled = True
+        for fi in range(1, 5):
+            tp = _dist2d(hand[TIPS[fi]], hand[PIPS[fi]])
+            pm = _dist2d(hand[PIPS[fi]], hand[MCPS[fi]])
+            if tp / max(pm, 0.001) > 0.4:
+                all_curled = False
+                break
+        if all_curled:
+            return True
+
+        palm_x = sum(hand[i].x for i in [0, 5, 9, 13, 17]) / 5
+        palm_y = sum(hand[i].y for i in [0, 5, 9, 13, 17]) / 5
+        hand_size = max(_dist2d(hand[0], hand[9]), 0.01)
+        for fi in range(1, 5):
+            tip = hand[TIPS[fi]]
+            d = ((tip.x - palm_x) ** 2 + (tip.y - palm_y) ** 2) ** 0.5
+            if d / hand_size > 0.4:
+                return False
+        return True
+
+    def is_fist(self):
+        """Left hand fist (for mouse clicks)."""
+        return self._is_hand_fist(self._left_hand_index())
+
+    def is_right_fist(self):
+        """Right hand fist."""
+        return self._is_hand_fist(self._right_hand_index())
+
+    def is_both_fists(self):
+        """Both hands detected and both making fists."""
+        left = self._left_hand_index()
+        right = self._right_hand_index()
+        if left is None or right is None:
+            return False
+        return self._is_hand_fist(left) and self._is_hand_fist(right)
+
+    # ── Right hand (ASL) ────────────────────────────────────
+
+    def get_right_hand(self):
+        """Return right hand landmarks for ASL recognition."""
+        hi = self._right_hand_index()
+        if hi is None:
+            return None
+        return self._landmarks[hi]
+
+    def get_right_hand_size(self):
+        """Right hand wrist-to-middle-MCP distance."""
+        hi = self._right_hand_index()
+        if hi is None:
+            return None
+        return max(_dist2d(self._landmarks[hi][0], self._landmarks[hi][9]), 0.01)
 
     def get_debug(self):
         return list(self._debug_data)
